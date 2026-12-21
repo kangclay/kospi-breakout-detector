@@ -606,6 +606,8 @@ def _prepare_market_rows(
     config: ScreenConfig,
     fundamentals: pd.DataFrame,
     krx_open: Optional[KRXOpenAPIClient] = None,
+    *,
+    exact_date: bool = False,
 ) -> tuple[pd.DataFrame, dict]:
     if snapshot.empty:
         return pd.DataFrame(), {"market": market, "snapshot_count": 0, "prefilter_count": 0, "history_count": 0}
@@ -637,7 +639,7 @@ def _prepare_market_rows(
         try:
             raw = history_by_ticker.get(ticker, pd.DataFrame()) if krx_open is not None else _legacy_stock().get_market_ohlcv_by_date(start_date, asof_date, ticker)
             features = build_price_features(raw, min_history=config.min_history)
-            if not features:
+            if not features or (exact_date and features["data_date"] != pd.Timestamp(asof_date).strftime("%Y-%m-%d")):
                 continue
             row = {
                 "ticker": ticker,
@@ -707,15 +709,25 @@ def _prepare_market_rows(
     }
 
 
-def run_screen(config: ScreenConfig, asof_date: Optional[str] = None) -> tuple[pd.DataFrame, dict]:
+def run_screen(
+    config: ScreenConfig, asof_date: Optional[str] = None, *, exact_date: bool = False
+) -> tuple[pd.DataFrame, dict]:
     krx_open = _krx_open_client(config.request_sleep)
-    resolved_asof = _resolve_asof_date(asof_date, config.markets, krx_open)
+    if exact_date and (not asof_date or krx_open is None):
+        raise KRXOpenAPIError("지정 거래일과 KRX Open API가 필요합니다.")
+    resolved_asof = asof_date if exact_date else _resolve_asof_date(asof_date, config.markets, krx_open)
     snapshots: dict[str, pd.DataFrame] = {}
     snapshot_errors: dict[str, str] = {}
     fundamental_tickers: set[str] = set()
     for market in config.markets:
         try:
             snapshot = _load_market_snapshot(resolved_asof, market, config.prefilter_limit, krx_open)
+            if exact_date and (
+                snapshot.empty
+                or "Date" not in snapshot
+                or set(pd.to_datetime(snapshot["Date"]).dt.strftime("%Y%m%d")) != {resolved_asof}
+            ):
+                raise KRXOpenAPIError("지정일 종가 스냅샷을 확인하지 못했습니다.")
             snapshots[market] = snapshot
             eligible = snapshot[
                 (snapshot["market_cap"] >= config.min_market_cap)
@@ -726,6 +738,11 @@ def run_screen(config: ScreenConfig, asof_date: Optional[str] = None) -> tuple[p
         except Exception as exc:
             print(f"[ERROR] {market} snapshot failed: {exc}", flush=True)
             snapshot_errors[market] = str(exc)[:180]
+
+    if exact_date and snapshot_errors:
+        raise KRXOpenAPIError(
+            f"{resolved_asof}: {', '.join(snapshot_errors)} 종가 미확인. 신규 후보를 발행하지 않습니다."
+        )
 
     fundamentals, fundamentals_source = _load_screen_fundamentals(
         config.fundamentals_path,
@@ -755,7 +772,11 @@ def run_screen(config: ScreenConfig, asof_date: Optional[str] = None) -> tuple[p
             stats["markets"].append({"market": market, "snapshot_count": 0, "prefilter_count": 0, "history_count": 0, "error": snapshot_errors[market]})
             continue
         snapshot = snapshots.get(market, pd.DataFrame())
-        frame, market_stats = _prepare_market_rows(snapshot, market, resolved_asof, config, fundamentals, krx_open)
+        frame, market_stats = _prepare_market_rows(
+            snapshot, market, resolved_asof, config, fundamentals, krx_open, exact_date=exact_date
+        )
+        if exact_date and market_stats["prefilter_count"] and not market_stats["history_count"]:
+            raise KRXOpenAPIError(f"{resolved_asof}: {market} 유효 시세 이력이 없습니다.")
         if not frame.empty:
             frames.append(frame)
         stats["markets"].append(market_stats)
@@ -799,6 +820,8 @@ def build_message(result: pd.DataFrame, stats: dict, top_n: int) -> str:
         regime = market_stat.get("regime", {})
         lines.append(f"{market_stat.get('market')}: regime={regime.get('state', 'UNKNOWN')} history={market_stat.get('history_count', 0)}")
 
+    buy_count = int(result["action"].eq("BUY_CANDIDATE").sum()) if not result.empty else 0
+    lines.append(f"신규 매수 후보: {buy_count}개")
     if result.empty:
         lines.append("\n오늘의 BUY_CANDIDATE가 없습니다.")
         lines.append("\n오늘의 ENTRY_WATCH가 없습니다.")
@@ -901,7 +924,10 @@ def _send_telegram(message: str) -> bool:
             timeout=15,
         )
         response.raise_for_status()
-    except requests.RequestException as exc:
+        if response.json().get("ok") is not True:
+            print("[WARN] Telegram에서 전송 성공을 확인하지 못했습니다.")
+            return False
+    except (requests.RequestException, ValueError, AttributeError) as exc:
         response = getattr(exc, "response", None)
         status = getattr(response, "status_code", None)
         description = ""
@@ -981,6 +1007,8 @@ def main() -> None:
     parser.add_argument("--require-krx-open-api", action="store_true", help="KRX_OPEN_API_KEY가 없으면 실행을 실패 처리")
     parser.add_argument("--require-fundamentals", action="store_true", help="CSV 또는 DART_API_KEY가 없으면 실행을 실패 처리")
     parser.add_argument("--notify", action="store_true")
+    parser.add_argument("--exact-date", action="store_true", help="지정일 데이터만 사용하며 이전 거래일로 대체하지 않음")
+    parser.add_argument("--require-notify", action="store_true", help="Telegram 전송 미확인을 실행 실패로 기록")
     parser.add_argument("--log-sheet", action="store_true")
     args = parser.parse_args()
 
@@ -1005,7 +1033,16 @@ def main() -> None:
         require_fundamentals=args.require_fundamentals,
         output_dir=args.output_dir,
     )
-    result, stats = run_screen(config, args.as_of_date.strip() or None)
+    if args.require_notify and not args.notify:
+        parser.error("--require-notify requires --notify")
+    if args.exact_date:
+        try:
+            datetime.strptime(args.as_of_date, "%Y%m%d")
+            if len(args.as_of_date) != 8:
+                raise ValueError
+        except ValueError:
+            parser.error("--exact-date requires --as-of-date YYYYMMDD")
+    result, stats = run_screen(config, args.as_of_date.strip() or None, exact_date=args.exact_date)
     csv_path, json_path = _write_reports(result, stats, config.output_dir)
     message = build_message(result, stats, config.top_n)
     print(message)
@@ -1014,8 +1051,8 @@ def main() -> None:
 
     if args.log_sheet:
         _log_sheet(result)
-    if args.notify:
-        _send_telegram(message)
+    if args.notify and not _send_telegram(message) and args.require_notify:
+        raise SystemExit("스크리닝 완료, Telegram 전송 미확인.")
 
 
 if __name__ == "__main__":

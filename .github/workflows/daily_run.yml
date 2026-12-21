@@ -2,14 +2,32 @@ name: Daily Multi-Factor Screener
 
 on:
   schedule:
-    # 18:17 KST (09:17 UTC): avoid GitHub Actions' high-load top-of-hour queue.
-    - cron: '17 9 * * 1-5'
+    - cron: '37 11 * * 1-5'  # 20:37 KST, Mon–Fri
+    - cron: '47 22 * * 1-5'  # 07:47 KST next day, Tue–Sat; retry only if unsent
   workflow_dispatch:
+    inputs:
+      session_date:
+        description: 'Report session (YYYY-MM-DD; optional)'
+        required: false
+        type: string
+      dry_run:
+        description: 'Validate only; do not send, record or update Sheets'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  actions: read
+  contents: read
+concurrency:
+  group: domestic-daily-screener
+  cancel-in-progress: false
 
 jobs:
   detector:
+    if: ${{ github.ref_name == github.event.repository.default_branch }}
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 65
 
     steps:
       - name: Checkout repository
@@ -20,32 +38,73 @@ jobs:
         with:
           python-version: "3.10"
 
+      - name: Select exact KRX trading session
+        id: session
+        env:
+          EVENT_SCHEDULE: ${{ github.event.schedule }}
+          REQUESTED_DATE: ${{ inputs.session_date }}
+        run: |
+          python -m pip install 'exchange-calendars==4.11.3' 'pandas<3'
+          python daily_schedule.py --schedule "$EVENT_SCHEDULE" --date "$REQUESTED_DATE"
+
+      - name: Check whether the session was already sent
+        id: delivery
+        if: steps.session.outputs.session == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SESSION_DAY: ${{ steps.session.outputs.day }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          if [ "$DRY_RUN" = true ]; then
+            echo "pending=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          count=$(gh api --method GET "repos/$GITHUB_REPOSITORY/actions/artifacts" \
+            -f name="domestic-screen-sent-$SESSION_DAY" -F per_page=100 \
+            --jq '[.artifacts[] | select(.expired == false and .workflow_run.head_branch == "main")] | length')
+          if [ "$count" -gt 0 ]; then
+            echo "pending=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "pending=true" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Restore Google Sheets key (optional)
+        if: steps.delivery.outputs.pending == 'true' && !inputs.dry_run
         env:
           GSHEET_KEY: ${{ secrets.GSHEET_KEY }}
         run: |
-          if [ -n "$GSHEET_KEY" ]; then
-            echo "$GSHEET_KEY" | base64 -d > gsheet_key.json
-            echo "gsheet_key.json restored"
-          else
-            echo "GSHEET_KEY not set; skip sheet logging key restore"
+          if [ -z "$GSHEET_KEY" ]; then
+            echo "::warning::Google Sheets key not configured; screening will continue."
+          elif ! printf '%s' "$GSHEET_KEY" | base64 -d > gsheet_key.json; then
+            rm -f gsheet_key.json
+            echo "::warning::Google Sheets key decode failed; screening will continue."
           fi
 
       - name: Install dependencies
+        if: steps.delivery.outputs.pending == 'true'
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
       - name: Run daily multi-factor screener
+        if: steps.delivery.outputs.pending == 'true'
+        id: screen
         env:
+          SESSION_DAY: ${{ steps.session.outputs.day }}
+          DRY_RUN: ${{ inputs.dry_run }}
           TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           KRX_OPEN_API_KEY: ${{ secrets.KRX_OPEN_API_KEY }}
           DART_API_KEY: ${{ secrets.DART_API_KEY }}
         run: |
+          delivery_args=()
+          if [ "$DRY_RUN" != true ]; then
+            delivery_args=(--notify --require-notify --log-sheet)
+          fi
           python -u daily_screener.py \
-            --notify \
-            --log-sheet \
+            --as-of-date "$SESSION_DAY" \
+            --exact-date \
+            "${delivery_args[@]}" \
             --require-krx-open-api \
             --require-fundamentals \
             --min-trading-value 2000000000 \
@@ -56,3 +115,23 @@ jobs:
             --min-factor-coverage 0.70 \
             --off-watch-factor-coverage 0.90 \
             --breakout-volume-multiple 1.30
+
+          printf '%s\n' "$SESSION_DAY" > "$RUNNER_TEMP/domestic-screen-sent.txt"
+
+      - name: Record verified Telegram delivery
+        if: steps.screen.outcome == 'success' && !inputs.dry_run
+        uses: actions/upload-artifact@v4
+        with:
+          name: domestic-screen-sent-${{ steps.session.outputs.day }}
+          path: ${{ runner.temp }}/domestic-screen-sent.txt
+          retention-days: 14
+          if-no-files-found: error
+
+      - name: Send final failure status if Telegram is available
+        if: failure() && steps.screen.outcome == 'failure' && steps.session.outputs.final == 'true' && !inputs.dry_run
+        env:
+          TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          SESSION_DAY: ${{ steps.session.outputs.day }}
+        run: |
+          python -c 'import os; from daily_screener import _send_telegram; day=os.environ["SESSION_DAY"]; _send_telegram(f"국내 스크리너 {day}: 시세 확인 또는 전송을 완료하지 못했습니다. 후보 0개라는 뜻이 아닙니다. GitHub Actions 로그를 확인해 주세요.")'
