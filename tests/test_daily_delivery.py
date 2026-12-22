@@ -5,21 +5,34 @@ from unittest.mock import Mock, patch
 
 import pandas as pd
 
-from daily_schedule import EVENING, MORNING, KST, session_day
+from daily_schedule import PRIMARY, RETRY, FINAL_RETRY, KST, session_day
 from daily_screener import ScreenConfig, _send_telegram, build_message, main, run_screen
 from krx_open_api import KRXOpenAPIError
 
 
 class SessionTests(unittest.TestCase):
-    def test_evening_and_next_morning_target_same_session(self):
-        self.assertEqual(session_day(datetime(2026, 12, 21, 20, 37, tzinfo=KST), EVENING), date(2026, 12, 21))
-        self.assertEqual(session_day(datetime(2026, 12, 22, 0, 45, tzinfo=KST), EVENING), date(2026, 12, 21))
-        self.assertEqual(session_day(datetime(2026, 12, 22, 7, 47, tzinfo=KST), MORNING), date(2026, 12, 21))
-        self.assertEqual(session_day(datetime(2026, 12, 19, 7, 47, tzinfo=KST), MORNING), date(2026, 12, 18))
+    def test_morning_and_retries_use_previous_session(self):
+        for hour, minute, schedule in [(8, 7, PRIMARY), (8, 37, RETRY), (13, 17, FINAL_RETRY), (20, 5, PRIMARY)]:
+            self.assertEqual(session_day(datetime(2026, 12, 22, hour, minute, tzinfo=KST), schedule),
+                             date(2026, 12, 21))
 
-    def test_manual_rejects_unclosed_session(self):
+    def test_monday_and_holiday_gap(self):
+        self.assertEqual(session_day(datetime(2026, 12, 21, 8, 7, tzinfo=KST), PRIMARY), date(2026, 12, 18))
+        self.assertEqual(session_day(datetime(2026, 12, 28, 8, 7, tzinfo=KST), PRIMARY), date(2026, 12, 24))
+        self.assertEqual(session_day(datetime(2027, 1, 4, 8, 7, tzinfo=KST), PRIMARY), date(2026, 12, 30))
+
+    def test_holiday_and_early_start_skip(self):
+        for day in [date(2026, 12, 25), date(2026, 12, 26), date(2026, 12, 31), date(2027, 1, 1)]:
+            self.assertIsNone(session_day(datetime(day.year, day.month, day.day, 8, 7, tzinfo=KST), PRIMARY))
+        self.assertIsNone(session_day(datetime(2026, 12, 22, 7, 59, tzinfo=KST), PRIMARY))
+
+    def test_manual_explicit_historical_date(self):
+        self.assertEqual(session_day(datetime(2026, 12, 22, 8, 7, tzinfo=KST), "", "2026-12-18"), date(2026, 12, 18))
+        self.assertIsNone(session_day(datetime(2026, 12, 28, 8, 7, tzinfo=KST), "", "2026-12-25"))
+
+    def test_manual_rejects_same_day_even_after_close(self):
         with self.assertRaises(ValueError):
-            session_day(datetime(2026, 12, 21, 11, tzinfo=KST), "", "2026-12-21")
+            session_day(datetime(2026, 12, 21, 20, 37, tzinfo=KST), "", "2026-12-21")
 
     def test_exact_date_rejects_missing_market_and_does_not_fallback(self):
         with patch("daily_screener._krx_open_client", return_value=Mock()), \
