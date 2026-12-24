@@ -8,7 +8,7 @@ import time
 import zipfile
 from dataclasses import dataclass
 from datetime import date
-from typing import Iterable
+from typing import Callable, Iterable
 from xml.etree import ElementTree
 
 import numpy as np
@@ -22,6 +22,10 @@ DART_INDEX_CATEGORIES = ("M210000", "M220000", "M230000")
 
 class OpenDARTError(RuntimeError):
     """An unavailable or invalid OpenDART response."""
+
+
+class _RetryablePayloadError(OpenDARTError):
+    """A malformed success response that can be retried within the transport budget."""
 
 
 @dataclass(frozen=True)
@@ -93,10 +97,14 @@ class OpenDARTClient:
         self.request_retries = request_retries
         self.retry_backoff = retry_backoff
 
-    def _get(self, endpoint: str, params: dict[str, str]) -> requests.Response:
+    def _get(self, endpoint: str, params: dict[str, str], *, validate: Callable | None = None):
         last_error: requests.RequestException | None = None
         last_status: int | None = None
+        last_payload_error: _RetryablePayloadError | None = None
         for attempt in range(1, self.request_retries + 1):
+            last_status = None
+            last_error = None
+            last_payload_error = None
             try:
                 response = self.session.get(
                     f"{DART_BASE_URL}/{endpoint}",
@@ -108,12 +116,19 @@ class OpenDARTClient:
             else:
                 last_status = response.status_code
                 if response.status_code == 200:
-                    return response
-                if response.status_code != 429 and response.status_code < 500:
+                    if validate is None:
+                        return response
+                    try:
+                        return validate(response)
+                    except _RetryablePayloadError as exc:
+                        last_payload_error = exc
+                elif response.status_code != 429 and response.status_code < 500:
                     raise OpenDARTError(f"OpenDART HTTP 요청 실패({response.status_code}): {endpoint}")
             if attempt < self.request_retries:
                 time.sleep(self.retry_backoff * (2 ** (attempt - 1)))
 
+        if last_payload_error is not None:
+            raise OpenDARTError(f"OpenDART 응답 검증 {self.request_retries}회 실패: {last_payload_error}") from None
         if last_status is not None:
             raise OpenDARTError(f"OpenDART HTTP 요청이 {self.request_retries}회 실패했습니다({last_status}): {endpoint}")
         detail = type(last_error).__name__ if last_error is not None else "UnknownError"
@@ -136,12 +151,35 @@ class OpenDARTClient:
                 rows.append({"ticker": ticker, "corp_code": corp_code})
         return pd.DataFrame(rows).drop_duplicates("ticker") if rows else pd.DataFrame(columns=["ticker", "corp_code"])
 
+    @staticmethod
+    def _validate_indices(response, batch_size, period, category):
+        # Only safe diagnostic fields; never echo the URL, key, response body or vendor message.
+        context = f"fnlttCmpnyIndx.json HTTP 200 batch={batch_size} period={period.business_year}/{period.report_code} category={category}"
+        try:
+            payload = response.json()
+        except ValueError:
+            raise _RetryablePayloadError(f"non-JSON ({context})") from None
+        if not isinstance(payload, dict):
+            raise _RetryablePayloadError(f"non-object JSON ({context})")
+        status = str(payload.get("status", ""))
+        if not re.fullmatch(r"[0-9]{3}", status):
+            raise _RetryablePayloadError(f"missing/invalid DART status ({context})")
+        if status == "013":
+            return []
+        if status != "000":
+            raise OpenDARTError(f"OpenDART 재무지표 오류 {status} ({context})")
+        rows = payload.get("list")
+        if (not isinstance(rows, list) or not rows or
+            not all(isinstance(row, dict) and {"corp_code", "idx_nm", "idx_val"} <= row.keys() for row in rows)):
+            raise _RetryablePayloadError(f"invalid success list ({context})")
+        return rows
+
     def financial_indices(self, corp_codes: Iterable[str], period: ReportPeriod) -> list[dict]:
         codes = [str(code) for code in corp_codes if re.fullmatch(r"\d{8}", str(code))]
         rows: list[dict] = []
         for category in DART_INDEX_CATEGORIES:
             for batch in _chunks(codes):
-                response = self._get(
+                rows.extend(self._get(
                     "fnlttCmpnyIndx.json",
                     {
                         "corp_code": ",".join(batch),
@@ -149,18 +187,8 @@ class OpenDARTClient:
                         "reprt_code": period.report_code,
                         "idx_cl_code": category,
                     },
-                )
-                try:
-                    payload = response.json()
-                except ValueError as exc:
-                    raise OpenDARTError("OpenDART 재무지표 응답이 JSON이 아닙니다.") from exc
-                status = str(payload.get("status", ""))
-                if status == "013":
-                    continue
-                if status != "000":
-                    message = str(payload.get("message", "알 수 없는 오류"))[:160]
-                    raise OpenDARTError(f"OpenDART 재무지표 오류 {status}: {message}")
-                rows.extend(row for row in payload.get("list", []) if isinstance(row, dict))
+                    validate=lambda response: self._validate_indices(response, len(batch), period, category),
+                ))
         return rows
 
 
